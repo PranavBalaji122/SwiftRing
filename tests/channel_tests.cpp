@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
         config.max_payload_bytes = 64; config.max_subscribers = 2;
         {
             auto c = Channel::create(name, config);
-            require(c.mapped_bytes() == 128 + 2 * 128 + 8 * 128);
+            require(c.mapped_bytes() == 128 + 128 + 2 * 128 + 8 * 128);
             c.claim_publisher();
             fails([&] { auto duplicate = Channel::create(name, config); });
             auto attached = Channel::open(name);

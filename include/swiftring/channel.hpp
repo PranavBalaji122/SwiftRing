@@ -1,11 +1,23 @@
 #pragma once
 #include <swiftring/config.hpp>
 #include <cstddef>
+#include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace swiftring {
 // Setup operations throw std::invalid_argument, std::runtime_error, or
-// std::system_error. No messaging operations exist in this milestone.
+// std::system_error. Messaging operations return explicit statuses.
+enum class MessageStatus {
+    PUBLISHED, MESSAGE, ACKNOWLEDGED, BUFFER_FULL, EMPTY, NO_SUBSCRIBER,
+    PAYLOAD_TOO_LARGE, DESTINATION_TOO_SMALL, INVALID_ACK, WRONG_ROLE,
+    UNSUPPORTED, SEQUENCE_EXHAUSTED
+};
+struct MessageResult {
+    MessageStatus status;
+    std::uint64_t sequence = 0;
+    std::size_t size = 0;
+};
 class Channel {
 public:
     static Channel create(std::string_view name, const ChannelConfig& config = {});
@@ -21,6 +33,11 @@ public:
     [[nodiscard]] std::size_t mapped_bytes() const noexcept { return bytes_; }
     // Exclusive across independently opened handles; released when handle closes.
     void claim_publisher();
+    // This milestone supports one stable subscriber slot, max_subscribers == 1.
+    void claim_subscriber();
+    [[nodiscard]] MessageResult try_publish(std::span<const std::byte> payload) noexcept;
+    [[nodiscard]] MessageResult try_receive(std::span<std::byte> destination) noexcept;
+    [[nodiscard]] MessageStatus acknowledge(std::uint64_t sequence) noexcept;
 private:
     Channel() = default;
     void close() noexcept;
@@ -28,5 +45,8 @@ private:
     void* mapping_ = nullptr;
     std::size_t bytes_ = 0;
     ChannelConfig config_{};
+    bool publisher_ = false;
+    bool subscriber_ = false;
+    std::uint64_t pending_ack_ = 0;
 };
 } // namespace swiftring
