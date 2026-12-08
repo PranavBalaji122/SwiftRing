@@ -1,0 +1,24 @@
+name: Linux foundation
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        sanitizers: [OFF, ON]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DSWIFTRING_ENABLE_SANITIZERS=${{ matrix.sanitizers }} -DCMAKE_INSTALL_PREFIX="$PWD/install"
+      - name: Build and test
+        run: |
+          cmake --build build --parallel
+          ctest --test-dir build --output-on-failure
+      - name: Verify external consumption
+        run: |
+          cmake --install build
+          cmake -S examples/consumer -B build-consumer -DCMAKE_PREFIX_PATH="$PWD/install"
+          cmake --build build-consumer --parallel
+          ./build-consumer/consumer
