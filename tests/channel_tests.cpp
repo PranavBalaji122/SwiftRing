@@ -1,5 +1,6 @@
 #include <swiftring/channel.hpp>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <fcntl.h>
 #include <iostream>
@@ -56,6 +57,30 @@ int main(int argc, char** argv) {
             fails([&] { c.claim_publisher(); });
             require(moved.config().capacity == 8);
         }
+        child("available");
+        // Independent child owns the publisher role; SIGKILL releases its locks.
+        int signal_pipe[2]; require(pipe(signal_pipe) == 0);
+        const auto owner = fork(); require(owner >= 0);
+        if (owner == 0) {
+            close(signal_pipe[0]);
+            try {
+                auto c = Channel::open(name); c.claim_publisher();
+                const char ready = 'R';
+                if (write(signal_pipe[1], &ready, 1) != 1) _exit(2);
+                for (;;) pause();
+            } catch (...) { _exit(3); }
+        }
+        close(signal_pipe[1]); char ready = 0;
+        require(read(signal_pipe[0], &ready, 1) == 1 && ready == 'R');
+        close(signal_pipe[0]);
+        {
+            auto competitor = Channel::open(name);
+            fails([&] { competitor.claim_publisher(); });
+        }
+        require(kill(owner, SIGKILL) == 0);
+        int killed_status = 0;
+        require(waitpid(owner, &killed_status, 0) == owner);
+        require(WIFSIGNALED(killed_status));
         child("available");
         Channel::unlink(name);
         fails([&] { auto c = Channel::open(name); });
