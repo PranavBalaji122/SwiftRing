@@ -21,7 +21,7 @@
 namespace swiftring {
 namespace {
 constexpr std::uint64_t magic = 0x535749465452494eULL;
-constexpr std::uint64_t version = 2;
+constexpr std::uint64_t version = 3;
 // All fields have fixed widths; no std::optional, pointers or size_t in the ABI.
 struct Header {
     std::uint64_t signature, abi, header_bytes, total_bytes;
@@ -32,14 +32,18 @@ struct Header {
 static_assert(sizeof(Header) == 128);
 struct alignas(64) Cursor { std::atomic<std::uint64_t> value{0}; };
 struct Control { Cursor published; Cursor registered; };
-struct Subscriber { Cursor ack; Cursor reserved; };
+struct alignas(64) Identity {
+    std::atomic<std::uint64_t> registered{0};
+    std::array<char, 56> name{};
+};
+struct Subscriber { Cursor ack; Identity identity; };
 static_assert(sizeof(Control) == 128 && sizeof(Subscriber) == 128);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 Control& control(void* mapping) {
     return *reinterpret_cast<Control*>(static_cast<std::byte*>(mapping) + sizeof(Header));
 }
-Subscriber& subscriber(void* mapping) {
-    return *reinterpret_cast<Subscriber*>(static_cast<std::byte*>(mapping) + sizeof(Header) + sizeof(Control));
+Subscriber& subscriber(void* mapping, std::size_t index) {
+    return *reinterpret_cast<Subscriber*>(static_cast<std::byte*>(mapping) + sizeof(Header) + sizeof(Control) + index * sizeof(Subscriber));
 }
 std::byte* slot(void* mapping, const ChannelConfig& c, std::uint64_t sequence) {
     const auto stride = (c.max_payload_bytes + 127) & ~std::size_t{63};
@@ -63,6 +67,20 @@ void lock(int fd, short type, off_t byte) {
     request.l_start = byte; request.l_len = 1;
     if (fcntl(fd, F_OFD_SETLK, &request) == -1) system_failure("channel lock");
 }
+// Setup-only guard. Polling never acquires a kernel lock.
+struct RangeLock {
+    int fd;
+    off_t byte;
+    RangeLock(int descriptor, off_t offset) : fd(descriptor), byte(offset) { lock(fd, F_WRLCK, byte); }
+    ~RangeLock() {
+        struct flock request{};
+        request.l_type = F_UNLCK; request.l_whence = SEEK_SET;
+        request.l_start = byte; request.l_len = 1;
+        (void)fcntl(fd, F_OFD_SETLK, &request);
+    }
+    RangeLock(const RangeLock&) = delete;
+    RangeLock& operator=(const RangeLock&) = delete;
+};
 std::size_t add(std::size_t a, std::size_t b) {
     if (b > std::numeric_limits<std::size_t>::max() - a) throw std::invalid_argument("layout overflow");
     return a + b;
@@ -113,6 +131,7 @@ Channel& Channel::operator=(Channel&& other) noexcept {
         bytes_ = std::exchange(other.bytes_, 0); config_ = other.config_;
         publisher_ = std::exchange(other.publisher_, false);
         subscriber_ = std::exchange(other.subscriber_, false);
+        subscriber_index_ = other.subscriber_index_;
         pending_ack_ = std::exchange(other.pending_ack_, 0);
     }
     return *this;
@@ -136,7 +155,8 @@ Channel Channel::create(std::string_view name, const ChannelConfig& config) {
     if (mapped == MAP_FAILED) system_failure("map channel");
     channel.mapping_ = mapped; channel.config_ = config;
     ::new (static_cast<std::byte*>(mapped) + sizeof(Header)) Control{};
-    ::new (static_cast<std::byte*>(mapped) + sizeof(Header) + sizeof(Control)) Subscriber{};
+    for (std::size_t i = 0; i < config.max_subscribers; ++i)
+        ::new (static_cast<std::byte*>(mapped) + sizeof(Header) + sizeof(Control) + i * sizeof(Subscriber)) Subscriber{};
     const std::uint64_t ready = 1;
     if (pwrite(channel.fd_, &ready, sizeof(ready), offsetof(Header, ready)) != static_cast<ssize_t>(sizeof(ready)))
         throw std::runtime_error("could not publish channel readiness");
@@ -187,25 +207,66 @@ void Channel::claim_publisher() {
     lock(fd_, F_WRLCK, 1);
     publisher_ = true;
 }
-void Channel::claim_subscriber() {
+void Channel::pause_publisher() {
+    if (!publisher_) throw std::logic_error("handle does not own publisher role");
+    lock(fd_, F_UNLCK, 1);
+    publisher_ = false;
+}
+void Channel::claim_subscriber(std::string_view id) {
     if (fd_ == -1) throw std::logic_error("closed channel handle");
-    if (config_.max_subscribers != 1 || config_.backpressure.policy != BackpressurePolicy::REJECT)
-        throw std::logic_error("only REJECT SPSC messaging is implemented");
-    lock(fd_, F_WRLCK, 2);
-    subscriber_ = true;
-    // The identity is the sole channel subscriber slot. Registration persists
-    // across close/crash; reconnecting never resets its ACK cursor.
-    control(mapping_).registered.value.store(1, std::memory_order_release);
+    if (config_.backpressure.policy != BackpressurePolicy::REJECT)
+        throw std::logic_error("only REJECT messaging is implemented");
+    if (id.empty() || id.size() > 55 || id.find('\0') != std::string_view::npos)
+        throw std::invalid_argument("subscriber ID must contain 1..55 non-NUL bytes");
+    if (subscriber_) {
+        if (id == subscriber(mapping_, subscriber_index_).identity.name.data()) return;
+        throw std::logic_error("handle already owns a different subscriber identity");
+    }
+    RangeLock roster(fd_, 2);
+    std::size_t available = config_.max_subscribers;
+    for (std::size_t i = 0; i < config_.max_subscribers; ++i) {
+        auto& entry = subscriber(mapping_, i);
+        if (entry.identity.registered.load(std::memory_order_acquire)) {
+            if (id == entry.identity.name.data()) {
+                lock(fd_, F_WRLCK, static_cast<off_t>(3 + i));
+                subscriber_index_ = i; subscriber_ = true;
+                return;
+            }
+        } else if (available == config_.max_subscribers) available = i;
+    }
+    if (available == config_.max_subscribers) throw std::runtime_error("subscriber roster is full");
+    if (publisher_) throw std::logic_error("pause publisher before adding a subscriber");
+    // Exclude publication for the entire admission transaction. Another
+    // publisher cannot acquire its role until this guard releases byte 1.
+    RangeLock publication(fd_, 1);
+    lock(fd_, F_WRLCK, static_cast<off_t>(3 + available));
+    auto& entry = subscriber(mapping_, available);
+    entry.identity.name.fill('\0');
+    std::memcpy(entry.identity.name.data(), id.data(), id.size());
+    entry.ack.value.store(control(mapping_).published.value.load(std::memory_order_acquire), std::memory_order_relaxed);
+    // The registration commit point. A crash before this leaves a reusable
+    // entry; a crash after this preserves this identity and its backlog.
+    entry.identity.registered.store(1, std::memory_order_release);
+    subscriber_index_ = available; subscriber_ = true;
 }
 MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept {
     if (!publisher_) return {MessageStatus::WRONG_ROLE};
-    if (config_.max_subscribers != 1 || config_.backpressure.policy != BackpressurePolicy::REJECT)
+    if (config_.backpressure.policy != BackpressurePolicy::REJECT)
         return {MessageStatus::UNSUPPORTED};
     if (payload.size() > config_.max_payload_bytes) return {MessageStatus::PAYLOAD_TOO_LARGE};
     auto& state = control(mapping_);
-    if (!state.registered.value.load(std::memory_order_acquire)) return {MessageStatus::NO_SUBSCRIBER};
     const auto published = state.published.value.load(std::memory_order_relaxed);
-    const auto ack = subscriber(mapping_).ack.value.load(std::memory_order_acquire);
+    auto ack = published;
+    bool any_subscriber = false;
+    for (std::size_t i = 0; i < config_.max_subscribers; ++i) {
+        auto& entry = subscriber(mapping_, i);
+        if (entry.identity.registered.load(std::memory_order_acquire)) {
+            any_subscriber = true;
+            const auto progress = entry.ack.value.load(std::memory_order_acquire);
+            if (progress < ack) ack = progress;
+        }
+    }
+    if (!any_subscriber) return {MessageStatus::NO_SUBSCRIBER};
     if (published == std::numeric_limits<std::uint64_t>::max()) return {MessageStatus::SEQUENCE_EXHAUSTED};
     if (published - ack >= config_.capacity) return {MessageStatus::BUFFER_FULL};
     const auto sequence = published + 1;
@@ -219,7 +280,7 @@ MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept 
 }
 MessageResult Channel::try_receive(std::span<std::byte> destination) noexcept {
     if (!subscriber_) return {MessageStatus::WRONG_ROLE};
-    const auto ack = subscriber(mapping_).ack.value.load(std::memory_order_relaxed);
+    const auto ack = subscriber(mapping_, subscriber_index_).ack.value.load(std::memory_order_relaxed);
     const auto published = control(mapping_).published.value.load(std::memory_order_acquire);
     if (ack == published) return {MessageStatus::EMPTY};
     const auto sequence = ack + 1;
@@ -236,7 +297,7 @@ MessageStatus Channel::acknowledge(std::uint64_t sequence) noexcept {
     if (sequence == 0 || sequence != pending_ack_) return MessageStatus::INVALID_ACK;
     // Copy completes before storage may be reused; application processing is
     // complete only when the caller chooses to acknowledge.
-    subscriber(mapping_).ack.value.store(sequence, std::memory_order_release);
+    subscriber(mapping_, subscriber_index_).ack.value.store(sequence, std::memory_order_release);
     pending_ack_ = 0;
     return MessageStatus::ACKNOWLEDGED;
 }

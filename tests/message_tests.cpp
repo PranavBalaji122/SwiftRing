@@ -43,8 +43,10 @@ int main(int argc, char** argv) {
             auto publisher = Channel::create(name, config); publisher.claim_publisher();
             const Payload first{42, ~std::uint64_t{42}}, second{43, ~std::uint64_t{43}};
             require(publisher.try_publish(bytes(first)).status == MessageStatus::NO_SUBSCRIBER);
+            publisher.pause_publisher();
             {
                 auto reader = Channel::open(name); reader.claim_subscriber();
+                publisher.claim_publisher();
                 require(reader.acknowledge(1) == MessageStatus::INVALID_ACK);
                 require(reader.try_publish(bytes(first)).status == MessageStatus::WRONG_ROLE);
                 std::array<std::byte, sizeof(Payload)> destination{};

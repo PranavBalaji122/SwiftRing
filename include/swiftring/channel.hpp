@@ -33,8 +33,11 @@ public:
     [[nodiscard]] std::size_t mapped_bytes() const noexcept { return bytes_; }
     // Exclusive across independently opened handles; released when handle closes.
     void claim_publisher();
-    // This milestone supports one stable subscriber slot, max_subscribers == 1.
-    void claim_subscriber();
+    // Releases exclusive publisher ownership; publishing then returns WRONG_ROLE.
+    void pause_publisher();
+    // New IDs require a paused publisher and start at the next publication.
+    // Existing IDs reconnect at their retained ACK cursor, even during publishing.
+    void claim_subscriber(std::string_view id = "default");
     [[nodiscard]] MessageResult try_publish(std::span<const std::byte> payload) noexcept;
     [[nodiscard]] MessageResult try_receive(std::span<std::byte> destination) noexcept;
     [[nodiscard]] MessageStatus acknowledge(std::uint64_t sequence) noexcept;
@@ -47,6 +50,7 @@ private:
     ChannelConfig config_{};
     bool publisher_ = false;
     bool subscriber_ = false;
+    std::size_t subscriber_index_ = 0;
     std::uint64_t pending_ack_ = 0;
 };
 } // namespace swiftring
