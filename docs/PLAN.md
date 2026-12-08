@@ -7,7 +7,7 @@ C++20 library, Linux x86-64, one publisher and multiple subscribers. Subscribers
 ## Milestones
 
 1. Foundation: CMake package, configuration API, validation, external consumer, Linux CI.
-2. Lifecycle: versioned shared mappings, readiness, exclusive roles, stable subscriber identities, safe cleanup and checked layout sizing.
+2. Lifecycle (mapping, validation, lifetime locks and publisher ownership implemented; subscriber identities pending): versioned shared mappings, readiness, exclusive roles, stable subscriber identities, safe cleanup and checked layout sizing.
 3. REJECT SPSC: complete-message publication, copy-out receive, explicit ACK, full/empty results, wraparound and subprocess tests.
 4. REJECT broadcast and restart: per-subscriber cursors, slowest-reader retention, deterministic crash tests.
 5. DROP_NEWEST: explicit incoming-loss result and counters, without mutating backlog.
