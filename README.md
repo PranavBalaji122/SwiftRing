@@ -2,7 +2,7 @@
 
 A C++20 shared-memory broadcast library targeting Linux x86-64.
 
-**Status: REJECT and DROP_NEWEST broadcast implemented; native verification of DROP_NEWEST is pending.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. Waiting policies, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
+**Status: REJECT and DROP_NEWEST broadcast implemented and tested on Linux x86-64.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. Waiting policies, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
 
 ## Build
 
@@ -163,3 +163,7 @@ int main() {
 The two fields form a nontransactional snapshot: concurrent activity can advance one between the reads. A committed drop count can also survive a publisher crash before the caller receives `DROPPED_NEWEST`. These metrics are neither exactly-once accounting of caller-observed results nor durable records across reboot or power loss.
 
 An incoming drop consumes no publication sequence. Subscribers therefore see consecutive transport sequences for accepted messages, not a delivery gap for the rejected incoming event. Include application event IDs in payloads when consumers need to identify missing source events. ACK-before-reuse and restart replay continue to protect accepted backlog under DROP_NEWEST.
+
+### DROP_NEWEST verification
+
+[Linux CI for the integration candidate](https://github.com/PranavBalaji122/SwiftRing/actions/runs/48200202712) passed all five test suites, 20 repeated broadcast startup runs, and the installed-package example both with and without ASan/UBSan. Coverage includes retained backlog, sequence continuity, errors versus drops, zero-length messages, repeated wraparound, observer statistics, publisher handoff, and subscriber death before ACK. The UINT64_MAX saturation guard was reviewed, not exercised by making an impractical number of public API calls. These are correctness checks, not performance benchmarks.
