@@ -35,7 +35,7 @@ int main() {
             for (std::uint64_t sequence = 1; sequence <= 2; ++sequence) {
                 std::array<std::byte, 1> received{};
                 const auto result = receiver.try_receive(received);
-                require(result.status == MessageStatus::MESSAGE && result.sequence == sequence);
+                require(result.status == MessageStatus::MESSAGE && result.sequence == sequence && result.size == payload.size());
                 require(received == payload);
                 require(receiver.acknowledge(sequence) == MessageStatus::ACKNOWLEDGED);
             }

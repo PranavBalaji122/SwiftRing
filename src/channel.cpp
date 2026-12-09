@@ -229,7 +229,21 @@ void Channel::claim_subscriber(std::string_view id) {
         if (id == subscriber(mapping_, subscriber_index_).identity.name.data()) return;
         throw std::logic_error("handle already owns a different subscriber identity");
     }
+    // Existing identities are immutable and never removed in this API. Their
+    // role locks are independent: reconnecting readers must not contend on
+    // the roster lock merely because they start at the same time.
+    for (std::size_t i = 0; i < config_.max_subscribers; ++i) {
+        auto& entry = subscriber(mapping_, i);
+        if (entry.identity.registered.load(std::memory_order_acquire) &&
+            id == entry.identity.name.data()) {
+            lock(fd_, F_WRLCK, static_cast<off_t>(3 + i));
+            subscriber_index_ = i; subscriber_ = true;
+            return;
+        }
+    }
     RangeLock roster(fd_, 2);
+    // Recheck under the lock: another creator may have registered this ID
+    // after our first scan. New registration remains serialized.
     std::size_t available = config_.max_subscribers;
     for (std::size_t i = 0; i < config_.max_subscribers; ++i) {
         auto& entry = subscriber(mapping_, i);
