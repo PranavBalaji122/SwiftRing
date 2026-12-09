@@ -41,6 +41,34 @@ int main() {
             }
         }
         Channel::unlink(name);
+        created = false;
+        {
+            ChannelConfig config;
+            config.capacity = 2;
+            config.max_subscribers = 1;
+            config.backpressure.policy = BackpressurePolicy::BLOCK;
+            config.backpressure.timeout = std::chrono::milliseconds{5};
+            auto publisher = Channel::create(name, config);
+            created = true;
+            auto receiver = Channel::open(name);
+            receiver.claim_subscriber("block-example");
+            publisher.claim_publisher();
+            const std::array payload{std::byte{7}};
+            require(publisher.publish(payload).status == MessageStatus::PUBLISHED);
+            require(publisher.publish(payload).status == MessageStatus::PUBLISHED);
+            require(publisher.try_publish(payload).status == MessageStatus::BUFFER_FULL);
+            require(publisher.publish(payload).status == MessageStatus::TIMEOUT);
+            std::array<std::byte, 1> received{};
+            const auto result = receiver.try_receive(received);
+            require(result.status == MessageStatus::MESSAGE && received == payload);
+            require(receiver.acknowledge(result.sequence) == MessageStatus::ACKNOWLEDGED);
+            require(publisher.publish(payload).sequence == 3);
+            const auto totals = receiver.stats();
+            require(totals.published_messages == 3 && totals.dropped_newest == 0);
+        }
+        Channel::unlink(name);
+        created = false;
+        std::cout << "Installed SwiftRing: BLOCK timeout preserves backlog and ACK permits progress.\n";
         std::cout << "Installed SwiftRing: published 2, dropped 1, received and ACKed 2.\n";
         return 0;
     } catch (const std::exception& error) {
