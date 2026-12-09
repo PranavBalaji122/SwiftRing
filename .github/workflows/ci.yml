@@ -5,19 +5,32 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
-        sanitizers: [OFF, ON]
+        include:
+          - compiler: g++
+            build_type: Debug
+            sanitizers: 'OFF'
+          - compiler: g++
+            build_type: Debug
+            sanitizers: 'ON'
+          - compiler: clang++
+            build_type: Release
+            sanitizers: 'OFF'
+    env:
+      CXX: ${{ matrix.compiler }}
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DSWIFTRING_ENABLE_SANITIZERS=${{ matrix.sanitizers }} -DCMAKE_INSTALL_PREFIX="$PWD/install"
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DSWIFTRING_ENABLE_SANITIZERS=${{ matrix.sanitizers }} -DCMAKE_INSTALL_PREFIX="$PWD/install"
       - name: Build and test
         run: |
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
-      - name: Check concurrent subscriber startup repeatedly
-        run: ctest --test-dir build -R '^broadcast$' --repeat until-fail:20 --output-on-failure
+      - name: Repeat broadcast and BLOCK concurrency checks
+        run: ctest --test-dir build -R '^(broadcast|block)$' --repeat until-fail:20 --output-on-failure
       - name: Verify external consumption
         run: |
           cmake --install build

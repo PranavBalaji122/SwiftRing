@@ -4,24 +4,28 @@
 #include <swiftring/channel.hpp>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <new>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <linux/futex.h>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace swiftring {
 namespace {
 constexpr std::uint64_t magic = 0x535749465452494eULL;
-constexpr std::uint64_t version = 4;
+constexpr std::uint64_t version = 5;
 // All fields have fixed widths; no std::optional, pointers or size_t in the ABI.
 struct Header {
     std::uint64_t signature, abi, header_bytes, total_bytes;
@@ -31,14 +35,18 @@ struct Header {
 };
 static_assert(sizeof(Header) == 128);
 struct alignas(64) Cursor { std::atomic<std::uint64_t> value{0}; };
-struct Control { Cursor published; Cursor dropped_newest; };
+struct alignas(64) SpaceEvent { std::atomic<std::uint32_t> value{0}; };
+struct Control { Cursor published; Cursor dropped_newest; SpaceEvent space; };
 struct alignas(64) Identity {
     std::atomic<std::uint64_t> registered{0};
     std::array<char, 56> name{};
 };
 struct Subscriber { Cursor ack; Identity identity; };
-static_assert(sizeof(Control) == 128 && sizeof(Subscriber) == 128);
+static_assert(sizeof(Control) == 192 && sizeof(Subscriber) == 128);
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t));
+static_assert(alignof(SpaceEvent) >= alignof(std::uint32_t));
 Control& control(void* mapping) {
     return *reinterpret_cast<Control*>(static_cast<std::byte*>(mapping) + sizeof(Header));
 }
@@ -221,8 +229,9 @@ void Channel::pause_publisher() {
 void Channel::claim_subscriber(std::string_view id) {
     if (fd_ == -1) throw std::logic_error("closed channel handle");
     if (config_.backpressure.policy != BackpressurePolicy::REJECT &&
-        config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST)
-        throw std::logic_error("only REJECT and DROP_NEWEST messaging are implemented");
+        config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST &&
+        config_.backpressure.policy != BackpressurePolicy::BLOCK)
+        throw std::logic_error("only REJECT, DROP_NEWEST and BLOCK messaging are implemented");
     if (id.empty() || id.size() > 55 || id.find('\0') != std::string_view::npos)
         throw std::invalid_argument("subscriber ID must contain 1..55 non-NUL bytes");
     if (subscriber_) {
@@ -273,7 +282,8 @@ void Channel::claim_subscriber(std::string_view id) {
 MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept {
     if (!publisher_) return {MessageStatus::WRONG_ROLE};
     if (config_.backpressure.policy != BackpressurePolicy::REJECT &&
-        config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST)
+        config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST &&
+        config_.backpressure.policy != BackpressurePolicy::BLOCK)
         return {MessageStatus::UNSUPPORTED};
     if (payload.size() > config_.max_payload_bytes) return {MessageStatus::PAYLOAD_TOO_LARGE};
     auto& state = control(mapping_);
@@ -291,7 +301,7 @@ MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept 
     if (!any_subscriber) return {MessageStatus::NO_SUBSCRIBER};
     if (published == std::numeric_limits<std::uint64_t>::max()) return {MessageStatus::SEQUENCE_EXHAUSTED};
     if (published - ack >= config_.capacity) {
-        if (config_.backpressure.policy == BackpressurePolicy::REJECT)
+        if (config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST)
             return {MessageStatus::BUFFER_FULL};
         // The exclusive publisher is the sole counter writer. A bounded
         // load/store suffices; no CAS retry loop is needed. Count the decision
@@ -309,6 +319,55 @@ MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept 
     // The only publication commit point: readers cannot see a partial slot.
     state.published.value.store(sequence, std::memory_order_release);
     return {MessageStatus::PUBLISHED, sequence, payload.size()};
+}
+MessageResult Channel::publish(std::span<const std::byte> payload, std::stop_token stop) noexcept {
+    if (stop.stop_requested()) return {MessageStatus::CANCELLED};
+    if (config_.backpressure.policy != BackpressurePolicy::BLOCK || !publisher_)
+        return try_publish(payload);
+
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    const auto timeout = config_.backpressure.timeout;
+    constexpr auto max_sleep = std::chrono::milliseconds{10};
+    bool first_attempt = true;
+    auto& event = control(mapping_).space.value;
+    for (;;) {
+        // Permit an initial nonblocking attempt even for a zero timeout. Every
+        // retry checks cancellation and elapsed time before touching the ring.
+        if (!first_attempt) {
+            if (stop.stop_requested()) return {MessageStatus::CANCELLED};
+            if (timeout && Clock::now() - started >= *timeout)
+                return {MessageStatus::TIMEOUT};
+        }
+        first_attempt = false;
+
+        // Snapshot BEFORE the capacity predicate. ACK release-stores progress,
+        // then increments this shared event. If it changes after the snapshot,
+        // FUTEX_WAIT's atomic comparison prevents sleeping past that wakeup.
+        const auto observed = event.load(std::memory_order_seq_cst);
+        const auto result = try_publish(payload);
+        if (result.status != MessageStatus::BUFFER_FULL) return result;
+        if (stop.stop_requested()) return {MessageStatus::CANCELLED};
+
+        auto sleep = std::chrono::duration_cast<std::chrono::nanoseconds>(max_sleep);
+        if (timeout) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started);
+            if (elapsed >= *timeout) return {MessageStatus::TIMEOUT};
+            const auto remaining = *timeout - elapsed;
+            if (remaining < sleep) sleep = remaining;
+        }
+        // Relative bounded sleeps avoid overflowing an absolute deadline for a
+        // huge timeout. Rechecks also recover from ACK committed before a peer
+        // crashes without notifying, and observe cancellation without callbacks.
+        const timespec interval{0, static_cast<long>(sleep.count())};
+        const auto waited = syscall(SYS_futex, &event, FUTEX_WAIT, observed,
+                                    &interval, nullptr, 0);
+        if (waited == -1) {
+            const int error = errno;
+            if (error != EAGAIN && error != EINTR && error != ETIMEDOUT)
+                return {MessageStatus::WAIT_ERROR};
+        }
+    }
 }
 MessageResult Channel::try_receive(std::span<std::byte> destination) noexcept {
     if (!subscriber_) return {MessageStatus::WRONG_ROLE};
@@ -331,6 +390,14 @@ MessageStatus Channel::acknowledge(std::uint64_t sequence) noexcept {
     // complete only when the caller chooses to acknowledge.
     subscriber(mapping_, subscriber_index_).ack.value.store(sequence, std::memory_order_release);
     pending_ack_ = 0;
+    if (config_.backpressure.policy == BackpressurePolicy::BLOCK) {
+        auto& event = control(mapping_).space.value;
+        event.fetch_add(1, std::memory_order_seq_cst);
+        // Shared FUTEX_WAKE, never FUTEX_PRIVATE_FLAG: subscribers may live in
+        // other processes. The single publisher is the only capacity waiter.
+        // ACK is already committed; failed wake is covered by bounded rechecks.
+        (void)syscall(SYS_futex, &event, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+    }
     return MessageStatus::ACKNOWLEDGED;
 }
 } // namespace swiftring

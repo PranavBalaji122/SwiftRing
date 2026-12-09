@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stop_token>
 #include <string_view>
 
 namespace swiftring {
@@ -11,7 +12,8 @@ namespace swiftring {
 enum class MessageStatus {
     PUBLISHED, MESSAGE, ACKNOWLEDGED, BUFFER_FULL, EMPTY, NO_SUBSCRIBER,
     PAYLOAD_TOO_LARGE, DESTINATION_TOO_SMALL, INVALID_ACK, WRONG_ROLE,
-    UNSUPPORTED, SEQUENCE_EXHAUSTED, DROPPED_NEWEST
+    UNSUPPORTED, SEQUENCE_EXHAUSTED, DROPPED_NEWEST, TIMEOUT, CANCELLED,
+    WAIT_ERROR
 };
 struct MessageResult {
     MessageStatus status;
@@ -45,6 +47,10 @@ public:
     // New IDs require a paused publisher and start at the next publication.
     // Existing IDs reconnect at their retained ACK cursor, even during publishing.
     void claim_subscriber(std::string_view id = "default");
+    // Applies the configured policy. BLOCK waits with optional timeout and
+    // cooperative cancellation. try_publish always makes one immediate attempt.
+    [[nodiscard]] MessageResult publish(std::span<const std::byte> payload,
+                                        std::stop_token stop = {}) noexcept;
     [[nodiscard]] MessageResult try_publish(std::span<const std::byte> payload) noexcept;
     [[nodiscard]] MessageResult try_receive(std::span<std::byte> destination) noexcept;
     [[nodiscard]] MessageStatus acknowledge(std::uint64_t sequence) noexcept;

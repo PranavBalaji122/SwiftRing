@@ -11,7 +11,7 @@ C++20 library, Linux x86-64, one publisher and multiple subscribers. Subscribers
 3. REJECT SPSC (implemented; deterministic crash-transition injection pending): complete-message publication, copy-out receive, explicit ACK, full/empty results, wraparound and subprocess tests.
 4. REJECT broadcast and restart (implemented; exhaustive fault injection pending): per-subscriber cursors, slowest-reader retention, deterministic crash tests.
 5. DROP_NEWEST (implemented; Linux CI passed): explicit incoming-loss opt-in, `DROPPED_NEWEST` result, and shared publication/drop statistics, without mutating accepted backlog. Reconnect, publisher handoff, rejected/error calls, and retained-message replay passed Linux tests. Counter saturation was reviewed without an exhaustive runtime saturation test.
-6. BLOCK, SPIN_WAIT, HYBRID: deadlines, cancellation, shared futex notifications and missed-wakeup/crash rechecks.
+6. BLOCK (implemented; native GCC/Clang and sanitizer checks passed): optional deadlines, stop-token cancellation, shared futex notifications and periodic missed-wakeup/crash rechecks. SPIN_WAIT and HYBRID remain pending.
 7. OVERWRITE_OLDEST: reservation/generation protocol, explicit loss opt-in, gap detection, stale-ACK rejection. Return READER_BUSY without eviction or publication if a reader is copying the target slot. Prove safety before implementation.
 8. Policy test matrix: unit tests, subprocess tests, deterministic fault injection, randomized sequence/checksum stress, allocation audits.
 9. Native benchmarks: per-policy attempted/accepted/delivered/lost rates, p50/p99/p99.9 latency, throughput, CPU, fanout and saturation. Separate publish-call, delivery, and all-ACK timing. Preserve raw repeated results and host details.
@@ -22,7 +22,7 @@ C++20 library, Linux x86-64, one publisher and multiple subscribers. Subscribers
 | Policy | Full ring | Retention |
 | --- | --- | --- |
 | REJECT | BUFFER_FULL immediately | Existing messages retained |
-| BLOCK | Sleep until space or optional timeout | ACK before reuse |
+| BLOCK | `try_publish`: BUFFER_FULL; `publish`: wait for space, timeout or cancellation | ACK before reuse |
 | SPIN_WAIT | Poll until space, deadline or cancellation | ACK before reuse |
 | DROP_NEWEST | Return DROPPED_NEWEST and count the incoming drop | Accepted backlog and ACK cursors retained |
 | OVERWRITE_OLDEST | Safely evict or return READER_BUSY | Evicted messages lost; report gaps |
@@ -36,12 +36,23 @@ Receiving is separate from ACK. Restart can replay unacknowledged retained messa
 
 - Creation requires `allow_message_loss = true` with DROP_NEWEST. REJECT remains the default; its full-ring result stays `BUFFER_FULL`.
 - A full-ring drop returns `DROPPED_NEWEST` with zero sequence and size. The shared drop counter saturates at `UINT64_MAX`; payload storage, publication sequence, and ACK progress do not change.
-- `Channel::stats() const noexcept` returns `ChannelStats { published_messages, dropped_newest }`, with both fields zero-initialized `std::uint64_t` values. Publication totals reflect committed messages under REJECT and DROP_NEWEST. Errors change neither count. A moved-from handle returns zeros.
-- Any mapped handle can observe the counters. They survive close/reopen and publisher handoff until unlink. ABI version 4 replaces version 3 despite unchanged physical storage size; incompatible objects must be removed and recreated.
+- `Channel::stats() const noexcept` returns `ChannelStats { published_messages, dropped_newest }`, with both fields zero-initialized `std::uint64_t` values. Publication totals reflect committed messages under all implemented policies. Errors change neither count. A moved-from handle returns zeros.
+- Any mapped handle can observe the counters. They survive close/reopen and publisher handoff until unlink. DROP_NEWEST introduced ABI version 4 without changing physical storage size. BLOCK now requires ABI version 5; incompatible objects must be removed and recreated.
 - Statistics are a nontransactional snapshot. A crash after committing a drop count but before returning its result can leave a counted drop that the caller did not observe. The API does not promise transactional exactly-once accounting or durable metrics.
 - A dropped incoming event consumes no transport sequence, so it does not create a subscriber delivery gap. Applications that need source-gap detection must carry their own event IDs. Accepted messages retain ACK-before-reuse and restart replay semantics.
 
 Acceptance tests cover opt-in validation, full-ring result, unchanged retained payloads and ACK cursors, progress after ACK, publication/drop totals across observers and publisher handoff, moved-from handles, and error paths that leave counts unchanged. Linux CI passed normal and ASan/UBSan configurations, including 20 repeated broadcast startup runs and external package consumption. Saturation at UINT64_MAX was reviewed, not reached through runtime calls. See the linked verification run in README.md.
+
+## BLOCK milestone contract
+
+- `publish(std::span<const std::byte>, std::stop_token stop = {}) noexcept` provides the waiting call. BLOCK `try_publish()` remains immediate and returns `BUFFER_FULL` on saturation. Other immediate errors return without waiting.
+- A configured timeout uses elapsed monotonic time. No timeout permits indefinite waiting until space or cancellation. Timeout zero allows the first attempt, returning `TIMEOUT` if full. A token stopped at entry returns `CANCELLED` before publishing; after full, cancellation and deadline are checked before subsequent attempts. Committed success wins over a later cancellation request.
+- `TIMEOUT`, `CANCELLED`, and `WAIT_ERROR` commit no message and change neither publication nor drop totals. `WAIT_ERROR` reports an unexpected waiting-system failure. The caller keeps its payload alive and unchanged while waiting.
+- Process-shared futex waits request at most 10 milliseconds per sleep. Successful BLOCK ACK updates progress and notification state and calls futex wake. Recheck capacity after expected-value changes, signal interruptions, spurious wakes and wait expiry. Periodic checks cover cancellation and progress committed before a peer dies without notifying; they never reclaim unacknowledged backlog.
+- REJECT and DROP_NEWEST hot paths remain unchanged and syscall-free. Polling performs no dynamic allocation or mutex locking; BLOCK ACK includes a syscall. Bounded polling attempts do not imply a bounded blocking call or hard real-time response deadline.
+- ABI version 5 grows the shared control area from 128 to 192 bytes for notification state. Existing objects require explicit removal and recreation. No subscriber removal or live policy changes are introduced.
+
+Native GCC Debug, GCC ASan/UBSan, and Clang Release validation passed, including 20 repetitions of BLOCK and broadcast checks plus installed-package consumption. Tests exercise immediate success/full behavior, zero and finite timeouts, pre-cancellation and cancellation while waiting, wakeup after ACK in another process, unchanged counters on unsuccessful waits, and repeated capacity/wait races. Dedicated crash-transition injection remains a later hardening task; do not describe periodic rechecks as proof of exhaustive crash recovery. SPIN_WAIT and HYBRID are separate follow-up work.
 
 ## Open before the relevant implementation stage
 
