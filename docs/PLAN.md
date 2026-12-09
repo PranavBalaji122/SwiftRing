@@ -11,7 +11,7 @@ C++20 library, Linux x86-64, one publisher and multiple subscribers. Subscribers
 3. REJECT SPSC (implemented; deterministic crash-transition injection pending): complete-message publication, copy-out receive, explicit ACK, full/empty results, wraparound and subprocess tests.
 4. REJECT broadcast and restart (implemented; exhaustive fault injection pending): per-subscriber cursors, slowest-reader retention, deterministic crash tests.
 5. DROP_NEWEST (implemented; Linux CI passed): explicit incoming-loss opt-in, `DROPPED_NEWEST` result, and shared publication/drop statistics, without mutating accepted backlog. Reconnect, publisher handoff, rejected/error calls, and retained-message replay passed Linux tests. Counter saturation was reviewed without an exhaustive runtime saturation test.
-6. BLOCK (implemented; native verification pending): optional deadlines, stop-token cancellation, shared futex notifications and periodic missed-wakeup/crash rechecks. SPIN_WAIT and HYBRID remain pending.
+6. BLOCK (implemented; native GCC/Clang and sanitizer checks passed): optional deadlines, stop-token cancellation, shared futex notifications and periodic missed-wakeup/crash rechecks. SPIN_WAIT and HYBRID remain pending.
 7. OVERWRITE_OLDEST: reservation/generation protocol, explicit loss opt-in, gap detection, stale-ACK rejection. Return READER_BUSY without eviction or publication if a reader is copying the target slot. Prove safety before implementation.
 8. Policy test matrix: unit tests, subprocess tests, deterministic fault injection, randomized sequence/checksum stress, allocation audits.
 9. Native benchmarks: per-policy attempted/accepted/delivered/lost rates, p50/p99/p99.9 latency, throughput, CPU, fanout and saturation. Separate publish-call, delivery, and all-ACK timing. Preserve raw repeated results and host details.
@@ -52,7 +52,7 @@ Acceptance tests cover opt-in validation, full-ring result, unchanged retained p
 - REJECT and DROP_NEWEST hot paths remain unchanged and syscall-free. Polling performs no dynamic allocation or mutex locking; BLOCK ACK includes a syscall. Bounded polling attempts do not imply a bounded blocking call or hard real-time response deadline.
 - ABI version 5 grows the shared control area from 128 to 192 bytes for notification state. Existing objects require explicit removal and recreation. No subscriber removal or live policy changes are introduced.
 
-Native validation remains pending. Acceptance should exercise immediate success/full behavior, zero and finite timeouts, pre-cancellation and cancellation while waiting, wakeup after ACK in another process, unchanged counters on unsuccessful waits, and repeated capacity/wait races. Dedicated crash-transition injection remains a later hardening task; do not describe periodic rechecks as proof of exhaustive crash recovery. SPIN_WAIT and HYBRID are separate follow-up work.
+Native GCC Debug, GCC ASan/UBSan, and Clang Release validation passed, including 20 repetitions of BLOCK and broadcast checks plus installed-package consumption. Tests exercise immediate success/full behavior, zero and finite timeouts, pre-cancellation and cancellation while waiting, wakeup after ACK in another process, unchanged counters on unsuccessful waits, and repeated capacity/wait races. Dedicated crash-transition injection remains a later hardening task; do not describe periodic rechecks as proof of exhaustive crash recovery. SPIN_WAIT and HYBRID are separate follow-up work.
 
 ## Open before the relevant implementation stage
 

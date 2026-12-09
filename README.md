@@ -2,7 +2,7 @@
 
 A C++20 shared-memory broadcast library targeting Linux x86-64.
 
-**Status: REJECT and DROP_NEWEST broadcast tested on Linux x86-64; BLOCK implemented with native verification pending.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. SPIN_WAIT, HYBRID, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
+**Status: REJECT, DROP_NEWEST, and BLOCK broadcast implemented and tested on Linux x86-64.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. SPIN_WAIT, HYBRID, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
 
 ## Build
 
@@ -101,7 +101,7 @@ The publisher copies size and payload before a release-store to the publication 
 
 Only one process can own each role. A writer dying before publication leaves its partial slot invisible and replaceable by the next publisher. A committed message remains visible. A subscriber reconnecting before ACK replays the message; after ACK it moves to the next. Application effects and publisher retries can still duplicate events. Dedicated crash-transition injection remains a later hardening task; current tests include a subscriber killed after receive but before ACK, retained backlog replay, publisher ownership death, and a three-reader subprocess stress run.
 
-These inter-process atomic operations rely on the supported Linux x86-64 compiler/platform contract and lock-free 64-bit atomics, not a universal ISO C++ IPC guarantee. No reboot durability is provided.
+These inter-process atomic operations rely on the supported Linux x86-64 compiler/platform contract and lock-free 32-bit and 64-bit atomics, not a universal ISO C++ IPC guarantee. No reboot durability is provided.
 
 ### Registration safety
 
@@ -220,4 +220,10 @@ BLOCK uses process-shared futex waits with requested sleep intervals of at most 
 
 The kernel atomically checks the futex word against the expected value before sleeping. SwiftRing rechecks its capacity predicate after wakes, expected-value changes (`EAGAIN`), signal interruptions (`EINTR`), and periodic wait expiry; a wake alone does not prove space is available. See [Linux FUTEX_WAIT semantics](https://man7.org/linux/man-pages/man2/FUTEX_WAIT.2const.html). The periodic recovery mechanism does not constitute comprehensive crash-transition fault-injection coverage.
 
-BLOCK native tests remain pending. Subscriber removal and live configuration changes are not implemented; a retained offline subscriber can keep the ring full until it reconnects and ACKs. SPIN_WAIT and HYBRID remain future policies.
+BLOCK native tests passed in GCC Debug, GCC ASan/UBSan, and Clang Release. Subscriber removal and live configuration changes are not implemented; a retained offline subscriber can keep the ring full until it reconnects and ACKs. SPIN_WAIT and HYBRID remain future policies.
+
+### BLOCK verification
+
+[Integration CI](https://github.com/PranavBalaji122/SwiftRing/actions/runs/48414136550) passed all six suites and external package consumption under GCC Debug, GCC ASan/UBSan, and Clang Release. Each configuration also passed 20 repetitions of both broadcast and BLOCK tests. Tests cover immediate results, zero/finite timeouts, pre-cancellation and in-flight cancellation, retained payloads, slowest-reader gating, cross-process ACK progress, and signal exposure during waits.
+
+Independent implementation and test reviews found no blocking issues. Deterministic injection at the check-to-sleep and ACK-before-notification transitions, forced WAIT_ERROR, event rollover, and maximum-duration timeout execution remain future hardening tests. Signal exposure does not prove that every run interrupted the exact futex syscall. These checks are not latency benchmarks or proof of exhaustive crash recovery.
