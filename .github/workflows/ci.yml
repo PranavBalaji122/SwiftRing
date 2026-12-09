@@ -16,6 +16,8 @@ jobs:
         run: |
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
+      - name: Check concurrent subscriber startup repeatedly
+        run: ctest --test-dir build -R '^broadcast$' --repeat until-fail:20 --output-on-failure
       - name: Verify external consumption
         run: |
           cmake --install build

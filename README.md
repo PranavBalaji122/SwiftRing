@@ -2,7 +2,7 @@
 
 A C++20 shared-memory broadcast library targeting Linux x86-64.
 
-**Status: REJECT broadcast implemented.** One publisher sends each message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. Waiting/loss policies, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
+**Status: REJECT and DROP_NEWEST broadcast implemented and tested on Linux x86-64.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. Waiting policies, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
 
 ## Build
 
@@ -45,11 +45,11 @@ See [the build plan](docs/PLAN.md) for milestones and delivery semantics.
 swiftring::Channel::unlink("prices");
 ```
 
-Names contain 1–200 ASCII letters, digits, underscores or hyphens. Objects use the `/swiftring_` prefix and mode 0600. Setup failures throw exceptions; OS failures use `std::system_error`. Existing names are never truncated. Incomplete or incompatible objects are rejected and require explicit removal. Inspection is available through `config()` and `mapped_bytes()`; there is no CLI yet.
+Names contain 1–200 ASCII letters, digits, underscores or hyphens. Objects use the `/swiftring_` prefix and mode 0600. Setup failures throw exceptions; OS failures use `std::system_error`. Existing names are never truncated. Incomplete or incompatible objects are rejected and require explicit removal. Inspection is available through `config()`, `mapped_bytes()`, and `stats()`; there is no CLI yet.
 
 Linux OFD byte-range locks coordinate initialization, lifetime and publisher ownership. Removal requires all handles to close. Publisher ownership survives a crash if another process still holds an inherited descriptor: forked children must close inherited handles or exec before independently opening a channel. Handles are move-only and not intended for concurrent method calls. Do not unlink, truncate or modify objects outside this API while in use; this is a cooperative single-user primitive, not a security boundary.
 
-The mapped header is immutable after creation. ABI version 3 adds stable subscriber identities and independent ACK cursors; older objects are rejected and must be explicitly removed and recreated. Creation can leave an incomplete object on failure. Sparse payload storage does not guarantee future memory availability: exhausting `/dev/shm` while writing mapped pages can fail at runtime. Message recovery and hard resource-reservation guarantees are future work.
+Layout metadata is immutable after creation. ABI version 4 adds shared DROP_NEWEST accounting without changing the physical storage size; older objects are rejected and must be explicitly removed and recreated. Creation can leave an incomplete object on failure. Sparse payload storage does not guarantee future memory availability: exhausting `/dev/shm` while writing mapped pages can fail at runtime. Comprehensive crash-transition recovery and hard resource-reservation guarantees are future work.
 
 Lifecycle references: [Linux shared-memory objects](https://man7.org/linux/man-pages/man3/shm_open.3.html) and [OFD locks](https://man7.org/linux/man-pages/man2/F_OFD_SETLK.2const.html).
 
@@ -91,7 +91,7 @@ Normally each endpoint runs in a separate process. Close all handles before unli
 - Receive returns that subscriber's oldest unacknowledged message. Repeated receive returns it again until ACK. An undersized destination reports its required size without authorizing a new ACK.
 - ACK accepts only the sequence successfully received by that handle. Duplicate, skipped, or zero ACKs fail. ACK state and subscriber identity transfer with a moved handle.
 - Empty messages are valid. Sequence exhaustion returns `SEQUENCE_EXHAUSTED`; drain and recreate instead of wrapping identity.
-- Non-REJECT publication returns `UNSUPPORTED`; subscriber claims reject unimplemented policies at setup.
+- REJECT and DROP_NEWEST are implemented. Other policies return `UNSUPPORTED` on publication; subscriber claims reject those unimplemented policies at setup.
 - Polling operations perform no allocation, mutex locking, or syscalls. Publish scans the configured subscriber table: O(max_subscribers), and O(1) when configured for one subscriber and fixed-size payloads. Receive/ACK use only their subscriber's cursor.
 - A handle is single-thread-owned. After fork, close inherited handles or exec; do not use inherited endpoint roles.
 
@@ -106,3 +106,64 @@ These inter-process atomic operations rely on the supported Linux x86-64 compile
 ### Registration safety
 
 Registration writes the ID and initial ACK before release-storing the registered flag. Publication checks that flag with acquire semantics. IDs remain immutable after registration; incomplete registration may be retried once its owning process exits. The publisher role cannot coexist with new registration, so a subscriber cannot be admitted halfway through publication. Reader role locks are separate from roster and publisher locks, allowing existing IDs to reconnect without changing membership.
+
+## DROP_NEWEST and shared statistics
+
+Choose DROP_NEWEST when keeping accepted backlog matters more than accepting every incoming message. Set both `policy = BackpressurePolicy::DROP_NEWEST` and `allow_message_loss = true` when creating the channel. Attachments use that stored configuration; retention modes cannot be switched live. REJECT remains the default and still returns `BUFFER_FULL` without dropping or counting an incoming message.
+
+When the ring is full, DROP_NEWEST returns `MessageStatus::DROPPED_NEWEST` with `sequence == 0` and `size == 0`. It increments the shared `dropped_newest` counter, which saturates at `UINT64_MAX`. Existing payloads, publication sequence, and all subscriber ACK cursors remain unchanged. Errors such as `NO_SUBSCRIBER`, `PAYLOAD_TOO_LARGE`, and `WRONG_ROLE` count as neither drops nor publications.
+
+This example deliberately fills a two-slot ring before receiving. In an application, the endpoints normally run in separate processes, and the publisher handles `DROPPED_NEWEST` explicitly.
+
+```cpp
+#include <array>
+#include <iostream>
+#include <swiftring/channel.hpp>
+
+int main() {
+    {
+        swiftring::ChannelConfig config;
+        config.capacity = 2;
+        config.backpressure.policy = swiftring::BackpressurePolicy::DROP_NEWEST;
+        config.backpressure.allow_message_loss = true;
+        auto publisher = swiftring::Channel::create("drop_example", config);
+        auto subscriber = swiftring::Channel::open("drop_example");
+        subscriber.claim_subscriber("recorder");
+        publisher.claim_publisher();
+
+        std::array<std::byte, 16> payload{};
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            auto result = publisher.try_publish(payload);
+            if (result.status == swiftring::MessageStatus::DROPPED_NEWEST) {
+                std::cout << "Incoming message dropped\n";
+            } else if (result.status != swiftring::MessageStatus::PUBLISHED) {
+                // Handle this error separately; it is not an incoming drop.
+                std::cerr << "Publication failed\n";
+                break;
+            }
+        }
+
+        auto totals = subscriber.stats(); // Any mapped handle can inspect totals.
+        std::cout << totals.published_messages << " published, "
+                  << totals.dropped_newest << " dropped\n"; // 2 published, 1 dropped
+        for (;;) {
+            auto received = subscriber.try_receive(payload);
+            if (received.status != swiftring::MessageStatus::MESSAGE) break;
+            // Process this accepted message before acknowledging it.
+            auto ack = subscriber.acknowledge(received.sequence);
+            if (ack != swiftring::MessageStatus::ACKNOWLEDGED) break;
+        }
+    }
+    swiftring::Channel::unlink("drop_example"); // All handles have closed.
+}
+```
+
+`Channel::stats() const noexcept` returns `ChannelStats`, containing `std::uint64_t published_messages` and `std::uint64_t dropped_newest`, both initialized to zero. The published count tracks committed publications for both supported policies. Statistics are observed in shared memory and survive closing/reopening handles and publisher handoff until the object is unlinked. A moved-from handle returns zero for both fields.
+
+The two fields form a nontransactional snapshot: concurrent activity can advance one between the reads. A committed drop count can also survive a publisher crash before the caller receives `DROPPED_NEWEST`. These metrics are neither exactly-once accounting of caller-observed results nor durable records across reboot or power loss.
+
+An incoming drop consumes no publication sequence. Subscribers therefore see consecutive transport sequences for accepted messages, not a delivery gap for the rejected incoming event. Include application event IDs in payloads when consumers need to identify missing source events. ACK-before-reuse and restart replay continue to protect accepted backlog under DROP_NEWEST.
+
+### DROP_NEWEST verification
+
+[Linux CI for the integration candidate](https://github.com/PranavBalaji122/SwiftRing/actions/runs/48200202712) passed all five test suites, 20 repeated broadcast startup runs, and the installed-package example both with and without ASan/UBSan. Coverage includes retained backlog, sequence continuity, errors versus drops, zero-length messages, repeated wraparound, observer statistics, publisher handoff, and subscriber death before ACK. The UINT64_MAX saturation guard was reviewed, not exercised by making an impractical number of public API calls. These are correctness checks, not performance benchmarks.

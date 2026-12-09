@@ -11,12 +11,16 @@ namespace swiftring {
 enum class MessageStatus {
     PUBLISHED, MESSAGE, ACKNOWLEDGED, BUFFER_FULL, EMPTY, NO_SUBSCRIBER,
     PAYLOAD_TOO_LARGE, DESTINATION_TOO_SMALL, INVALID_ACK, WRONG_ROLE,
-    UNSUPPORTED, SEQUENCE_EXHAUSTED
+    UNSUPPORTED, SEQUENCE_EXHAUSTED, DROPPED_NEWEST
 };
 struct MessageResult {
     MessageStatus status;
     std::uint64_t sequence = 0;
     std::size_t size = 0;
+};
+struct ChannelStats {
+    std::uint64_t published_messages = 0;
+    std::uint64_t dropped_newest = 0;
 };
 class Channel {
 public:
@@ -31,6 +35,9 @@ public:
     Channel& operator=(const Channel&) = delete;
     [[nodiscard]] const ChannelConfig& config() const noexcept { return config_; }
     [[nodiscard]] std::size_t mapped_bytes() const noexcept { return bytes_; }
+    // Independent shared counter reads, not an atomic snapshot. Drops saturate
+    // at UINT64_MAX. A moved-from handle returns zero counters.
+    [[nodiscard]] ChannelStats stats() const noexcept;
     // Exclusive across independently opened handles; released when handle closes.
     void claim_publisher();
     // Releases exclusive publisher ownership; publishing then returns WRONG_ROLE.

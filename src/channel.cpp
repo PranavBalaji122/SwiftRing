@@ -21,7 +21,7 @@
 namespace swiftring {
 namespace {
 constexpr std::uint64_t magic = 0x535749465452494eULL;
-constexpr std::uint64_t version = 3;
+constexpr std::uint64_t version = 4;
 // All fields have fixed widths; no std::optional, pointers or size_t in the ABI.
 struct Header {
     std::uint64_t signature, abi, header_bytes, total_bytes;
@@ -31,7 +31,7 @@ struct Header {
 };
 static_assert(sizeof(Header) == 128);
 struct alignas(64) Cursor { std::atomic<std::uint64_t> value{0}; };
-struct Control { Cursor published; Cursor registered; };
+struct Control { Cursor published; Cursor dropped_newest; };
 struct alignas(64) Identity {
     std::atomic<std::uint64_t> registered{0};
     std::array<char, 56> name{};
@@ -136,6 +136,12 @@ Channel& Channel::operator=(Channel&& other) noexcept {
     }
     return *this;
 }
+ChannelStats Channel::stats() const noexcept {
+    if (!mapping_) return {};
+    const auto& state = control(mapping_);
+    return {state.published.value.load(std::memory_order_relaxed),
+            state.dropped_newest.value.load(std::memory_order_relaxed)};
+}
 Channel Channel::create(std::string_view name, const ChannelConfig& config) {
     const auto path = object_name(name);
     auto header = header_for(config);
@@ -214,15 +220,30 @@ void Channel::pause_publisher() {
 }
 void Channel::claim_subscriber(std::string_view id) {
     if (fd_ == -1) throw std::logic_error("closed channel handle");
-    if (config_.backpressure.policy != BackpressurePolicy::REJECT)
-        throw std::logic_error("only REJECT messaging is implemented");
+    if (config_.backpressure.policy != BackpressurePolicy::REJECT &&
+        config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST)
+        throw std::logic_error("only REJECT and DROP_NEWEST messaging are implemented");
     if (id.empty() || id.size() > 55 || id.find('\0') != std::string_view::npos)
         throw std::invalid_argument("subscriber ID must contain 1..55 non-NUL bytes");
     if (subscriber_) {
         if (id == subscriber(mapping_, subscriber_index_).identity.name.data()) return;
         throw std::logic_error("handle already owns a different subscriber identity");
     }
+    // Existing identities are immutable and never removed in this API. Their
+    // role locks are independent: reconnecting readers must not contend on
+    // the roster lock merely because they start at the same time.
+    for (std::size_t i = 0; i < config_.max_subscribers; ++i) {
+        auto& entry = subscriber(mapping_, i);
+        if (entry.identity.registered.load(std::memory_order_acquire) &&
+            id == entry.identity.name.data()) {
+            lock(fd_, F_WRLCK, static_cast<off_t>(3 + i));
+            subscriber_index_ = i; subscriber_ = true;
+            return;
+        }
+    }
     RangeLock roster(fd_, 2);
+    // Recheck under the lock: another creator may have registered this ID
+    // after our first scan. New registration remains serialized.
     std::size_t available = config_.max_subscribers;
     for (std::size_t i = 0; i < config_.max_subscribers; ++i) {
         auto& entry = subscriber(mapping_, i);
@@ -251,7 +272,8 @@ void Channel::claim_subscriber(std::string_view id) {
 }
 MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept {
     if (!publisher_) return {MessageStatus::WRONG_ROLE};
-    if (config_.backpressure.policy != BackpressurePolicy::REJECT)
+    if (config_.backpressure.policy != BackpressurePolicy::REJECT &&
+        config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST)
         return {MessageStatus::UNSUPPORTED};
     if (payload.size() > config_.max_payload_bytes) return {MessageStatus::PAYLOAD_TOO_LARGE};
     auto& state = control(mapping_);
@@ -268,7 +290,17 @@ MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept 
     }
     if (!any_subscriber) return {MessageStatus::NO_SUBSCRIBER};
     if (published == std::numeric_limits<std::uint64_t>::max()) return {MessageStatus::SEQUENCE_EXHAUSTED};
-    if (published - ack >= config_.capacity) return {MessageStatus::BUFFER_FULL};
+    if (published - ack >= config_.capacity) {
+        if (config_.backpressure.policy == BackpressurePolicy::REJECT)
+            return {MessageStatus::BUFFER_FULL};
+        // The exclusive publisher is the sole counter writer. A bounded
+        // load/store suffices; no CAS retry loop is needed. Count the decision
+        // before returning: a crash here may leave a counted, unobserved drop.
+        const auto dropped = state.dropped_newest.value.load(std::memory_order_relaxed);
+        if (dropped != std::numeric_limits<std::uint64_t>::max())
+            state.dropped_newest.value.store(dropped + 1, std::memory_order_relaxed);
+        return {MessageStatus::DROPPED_NEWEST};
+    }
     const auto sequence = published + 1;
     auto* target = slot(mapping_, config_, sequence);
     const std::uint64_t size = payload.size();
