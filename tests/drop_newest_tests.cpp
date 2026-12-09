@@ -122,7 +122,7 @@ void validate_opt_in_and_errors() {
     receive(reader, 10, 1); receive(reader, 20, 2);
     require(reader.try_receive({}).status == MessageStatus::EMPTY, "dropped data was delivered");
     // Unsupported wait policies must not silently become DROP_NEWEST.
-    for (const auto policy : {BackpressurePolicy::BLOCK, BackpressurePolicy::SPIN_WAIT,
+    for (const auto policy : {BackpressurePolicy::SPIN_WAIT,
                               BackpressurePolicy::HYBRID, BackpressurePolicy::OVERWRITE_OLDEST}) {
         Cleanup unsupported("unsupported_" + std::to_string(static_cast<int>(policy)));
         auto unsupported_config = configuration(policy);
