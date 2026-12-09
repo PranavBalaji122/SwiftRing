@@ -2,7 +2,7 @@
 
 A C++20 shared-memory broadcast library targeting Linux x86-64.
 
-**Status: REJECT and DROP_NEWEST broadcast implemented and tested on Linux x86-64.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. Waiting policies, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
+**Status: REJECT and DROP_NEWEST broadcast tested on Linux x86-64; BLOCK implemented with native verification pending.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. SPIN_WAIT, HYBRID, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
 
 ## Build
 
@@ -49,7 +49,7 @@ Names contain 1–200 ASCII letters, digits, underscores or hyphens. Objects use
 
 Linux OFD byte-range locks coordinate initialization, lifetime and publisher ownership. Removal requires all handles to close. Publisher ownership survives a crash if another process still holds an inherited descriptor: forked children must close inherited handles or exec before independently opening a channel. Handles are move-only and not intended for concurrent method calls. Do not unlink, truncate or modify objects outside this API while in use; this is a cooperative single-user primitive, not a security boundary.
 
-Layout metadata is immutable after creation. ABI version 4 adds shared DROP_NEWEST accounting without changing the physical storage size; older objects are rejected and must be explicitly removed and recreated. Creation can leave an incomplete object on failure. Sparse payload storage does not guarantee future memory availability: exhausting `/dev/shm` while writing mapped pages can fail at runtime. Comprehensive crash-transition recovery and hard resource-reservation guarantees are future work.
+Layout metadata is immutable after creation. ABI version 5 adds a shared notification word for BLOCK and grows the control area from 128 to 192 bytes; older objects are rejected and must be explicitly removed and recreated. Creation can leave an incomplete object on failure. Sparse payload storage does not guarantee future memory availability: exhausting `/dev/shm` while writing mapped pages can fail at runtime. Comprehensive crash-transition recovery and hard resource-reservation guarantees are future work.
 
 Lifecycle references: [Linux shared-memory objects](https://man7.org/linux/man-pages/man3/shm_open.3.html) and [OFD locks](https://man7.org/linux/man-pages/man2/F_OFD_SETLK.2const.html).
 
@@ -91,8 +91,8 @@ Normally each endpoint runs in a separate process. Close all handles before unli
 - Receive returns that subscriber's oldest unacknowledged message. Repeated receive returns it again until ACK. An undersized destination reports its required size without authorizing a new ACK.
 - ACK accepts only the sequence successfully received by that handle. Duplicate, skipped, or zero ACKs fail. ACK state and subscriber identity transfer with a moved handle.
 - Empty messages are valid. Sequence exhaustion returns `SEQUENCE_EXHAUSTED`; drain and recreate instead of wrapping identity.
-- REJECT and DROP_NEWEST are implemented. Other policies return `UNSUPPORTED` on publication; subscriber claims reject those unimplemented policies at setup.
-- Polling operations perform no allocation, mutex locking, or syscalls. Publish scans the configured subscriber table: O(max_subscribers), and O(1) when configured for one subscriber and fixed-size payloads. Receive/ACK use only their subscriber's cursor.
+- REJECT, DROP_NEWEST, and BLOCK are implemented. Other policies return `UNSUPPORTED` on publication; subscriber claims reject those unimplemented policies at setup.
+- Polling operations perform no allocation or mutex locking. REJECT and DROP_NEWEST hot paths remain syscall-free; BLOCK ACK performs a futex wake. `try_publish()` scans the configured subscriber table: O(max_subscribers), and O(1) when configured for one subscriber and fixed-size payloads. Receive/ACK use only their subscriber's cursor; BLOCK ACK also updates the shared notification word.
 - A handle is single-thread-owned. After fork, close inherited handles or exec; do not use inherited endpoint roles.
 
 ### Ordering and restart contract
@@ -158,7 +158,7 @@ int main() {
 }
 ```
 
-`Channel::stats() const noexcept` returns `ChannelStats`, containing `std::uint64_t published_messages` and `std::uint64_t dropped_newest`, both initialized to zero. The published count tracks committed publications for both supported policies. Statistics are observed in shared memory and survive closing/reopening handles and publisher handoff until the object is unlinked. A moved-from handle returns zero for both fields.
+`Channel::stats() const noexcept` returns `ChannelStats`, containing `std::uint64_t published_messages` and `std::uint64_t dropped_newest`, both initialized to zero. The published count tracks committed publications for all implemented policies. Statistics are observed in shared memory and survive closing/reopening handles and publisher handoff until the object is unlinked. A moved-from handle returns zero for both fields.
 
 The two fields form a nontransactional snapshot: concurrent activity can advance one between the reads. A committed drop count can also survive a publisher crash before the caller receives `DROPPED_NEWEST`. These metrics are neither exactly-once accounting of caller-observed results nor durable records across reboot or power loss.
 
@@ -167,3 +167,57 @@ An incoming drop consumes no publication sequence. Subscribers therefore see con
 ### DROP_NEWEST verification
 
 [Linux CI for the integration candidate](https://github.com/PranavBalaji122/SwiftRing/actions/runs/48200202712) passed all five test suites, 20 repeated broadcast startup runs, and the installed-package example both with and without ASan/UBSan. Coverage includes retained backlog, sequence continuity, errors versus drops, zero-length messages, repeated wraparound, observer statistics, publisher handoff, and subscriber death before ACK. The UINT64_MAX saturation guard was reviewed, not exercised by making an impractical number of public API calls. These are correctness checks, not performance benchmarks.
+
+## BLOCK publication
+
+Select `BackpressurePolicy::BLOCK` at channel creation to wait for the slowest registered subscriber to free space. `try_publish()` remains an immediate attempt and returns `BUFFER_FULL` when full. Use `publish(std::span<const std::byte>, std::stop_token stop = {}) noexcept` to wait. BLOCK preserves accepted backlog and never counts an incoming drop.
+
+Set `config.backpressure.timeout` to an optional `std::chrono::nanoseconds` duration. No timeout (`std::nullopt`) allows waiting until capacity becomes available or cancellation is requested. A zero timeout still permits the first publication attempt; a full ring then returns `TIMEOUT`. Errors such as `WRONG_ROLE`, `PAYLOAD_TOO_LARGE`, and `NO_SUBSCRIBER` return without waiting.
+
+```cpp
+#include <array>
+#include <chrono>
+#include <iostream>
+#include <stop_token>
+#include <swiftring/channel.hpp>
+
+int main() {
+    {
+        swiftring::ChannelConfig config;
+        config.capacity = 2;
+        config.backpressure.policy = swiftring::BackpressurePolicy::BLOCK;
+        config.backpressure.timeout = std::chrono::milliseconds{50};
+        auto publisher = swiftring::Channel::create("block_example", config);
+        auto subscriber = swiftring::Channel::open("block_example");
+        subscriber.claim_subscriber("recorder");
+        publisher.claim_publisher();
+
+        std::array<std::byte, 16> payload{};
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            auto result = publisher.publish(payload);
+            if (result.status == swiftring::MessageStatus::TIMEOUT) {
+                // This example leaves both accepted messages unacknowledged.
+                std::cout << "Timed out waiting for subscriber ACK\n";
+            } else if (result.status != swiftring::MessageStatus::PUBLISHED) {
+                std::cerr << "Publication failed\n";
+                break;
+            }
+        }
+
+        std::stop_source stop;
+        stop.request_stop();
+        auto cancelled = publisher.publish(payload, stop.get_token());
+        if (cancelled.status == swiftring::MessageStatus::CANCELLED)
+            std::cout << "Cancelled before publication\n";
+    }
+    swiftring::Channel::unlink("block_example");
+}
+```
+
+A token already stopped at entry returns `CANCELLED` before publishing. After a full result, the implementation checks cancellation and elapsed monotonic time before subsequent attempts. A publication already committed returns `PUBLISHED` even if cancellation arrives afterward. `TIMEOUT`, `CANCELLED`, and `WAIT_ERROR` indicate no publication by that call; they leave publication/drop totals unchanged. `WAIT_ERROR` reports an unexpected waiting-system failure. Keep payload bytes alive and unchanged throughout `publish()`, and continue to use each handle from only one thread. A different thread may request stop through its own stop-source handle.
+
+BLOCK uses process-shared futex waits with requested sleep intervals of at most 10 milliseconds. Successful ACK stores progress, updates the notification word, and calls futex wake. Periodic rechecks notice cancellation and ACK progress even if a subscriber dies after committing ACK but before notifying the publisher. They do not discard the backlog of a subscriber that died before ACK. The interval and configured timeout are not hard real-time response guarantees: scheduling can delay the process.
+
+The kernel atomically checks the futex word against the expected value before sleeping. SwiftRing rechecks its capacity predicate after wakes, expected-value changes (`EAGAIN`), signal interruptions (`EINTR`), and periodic wait expiry; a wake alone does not prove space is available. See [Linux FUTEX_WAIT semantics](https://man7.org/linux/man-pages/man2/FUTEX_WAIT.2const.html). The periodic recovery mechanism does not constitute comprehensive crash-transition fault-injection coverage.
+
+BLOCK native tests remain pending. Subscriber removal and live configuration changes are not implemented; a retained offline subscriber can keep the ring full until it reconnects and ACKs. SPIN_WAIT and HYBRID remain future policies.
