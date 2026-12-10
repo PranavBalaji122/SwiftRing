@@ -61,9 +61,10 @@ int main() {
                 require(publisher.publish(payload).status == MessageStatus::TIMEOUT);
                 std::array<std::byte, 1> received{};
                 const auto result = receiver.try_receive(received);
-                require(result.status == MessageStatus::MESSAGE && received == payload);
+                require(result.status == MessageStatus::MESSAGE && result.sequence == 1 && result.size == payload.size() && received == payload);
                 require(receiver.acknowledge(result.sequence) == MessageStatus::ACKNOWLEDGED);
-                require(publisher.publish(payload).sequence == 3);
+                const auto resumed = publisher.publish(payload);
+                require(resumed.status == MessageStatus::PUBLISHED && resumed.sequence == 3);
                 const auto totals = receiver.stats();
                 require(totals.published_messages == 3 && totals.dropped_newest == 0);
             }
