@@ -232,8 +232,9 @@ void Channel::claim_subscriber(std::string_view id) {
     if (config_.backpressure.policy != BackpressurePolicy::REJECT &&
         config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST &&
         config_.backpressure.policy != BackpressurePolicy::BLOCK &&
-        config_.backpressure.policy != BackpressurePolicy::SPIN_WAIT)
-        throw std::logic_error("only REJECT, DROP_NEWEST, BLOCK and SPIN_WAIT messaging are implemented");
+        config_.backpressure.policy != BackpressurePolicy::SPIN_WAIT &&
+        config_.backpressure.policy != BackpressurePolicy::HYBRID)
+        throw std::logic_error("configured messaging policy is not implemented");
     if (id.empty() || id.size() > 55 || id.find('\0') != std::string_view::npos)
         throw std::invalid_argument("subscriber ID must contain 1..55 non-NUL bytes");
     if (subscriber_) {
@@ -286,7 +287,8 @@ MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept 
     if (config_.backpressure.policy != BackpressurePolicy::REJECT &&
         config_.backpressure.policy != BackpressurePolicy::DROP_NEWEST &&
         config_.backpressure.policy != BackpressurePolicy::BLOCK &&
-        config_.backpressure.policy != BackpressurePolicy::SPIN_WAIT)
+        config_.backpressure.policy != BackpressurePolicy::SPIN_WAIT &&
+        config_.backpressure.policy != BackpressurePolicy::HYBRID)
         return {MessageStatus::UNSUPPORTED};
     if (payload.size() > config_.max_payload_bytes) return {MessageStatus::PAYLOAD_TOO_LARGE};
     auto& state = control(mapping_);
@@ -325,15 +327,18 @@ MessageResult Channel::try_publish(std::span<const std::byte> payload) noexcept 
 }
 MessageResult Channel::publish(std::span<const std::byte> payload, std::stop_token stop) noexcept {
     if (stop.stop_requested()) return {MessageStatus::CANCELLED};
-    const bool spin = config_.backpressure.policy == BackpressurePolicy::SPIN_WAIT;
-    if ((!spin && config_.backpressure.policy != BackpressurePolicy::BLOCK) || !publisher_)
+    const bool spin_wait = config_.backpressure.policy == BackpressurePolicy::SPIN_WAIT;
+    const bool hybrid = config_.backpressure.policy == BackpressurePolicy::HYBRID;
+    const bool waiting = spin_wait || hybrid || config_.backpressure.policy == BackpressurePolicy::BLOCK;
+    if (!waiting || !publisher_)
         return try_publish(payload);
 
     using Clock = std::chrono::steady_clock;
     const auto timeout = config_.backpressure.timeout;
-    // Indefinite spinning needs only capacity and cancellation checks, with no
-    // clock reads. Finite waits compare elapsed time, avoiding deadline overflow.
-    const auto started = timeout ? Clock::now() : Clock::time_point{};
+    // BLOCK and HYBRID need elapsed time for the timeout; HYBRID also times
+    // its spin phase. SPIN_WAIT without a deadline needs no clock reads.
+    const auto started = (timeout || hybrid) ? Clock::now() : Clock::time_point{};
+    const auto spin_duration = config_.backpressure.spin_duration;
     constexpr auto max_sleep = std::chrono::milliseconds{10};
     bool first_attempt = true;
     auto& event = control(mapping_).space.value;
@@ -347,18 +352,20 @@ MessageResult Channel::publish(std::span<const std::byte> payload, std::stop_tok
         }
         first_attempt = false;
 
-        // BLOCK snapshots BEFORE the capacity predicate. ACK release-stores
-        // progress, then increments this event. A change after the snapshot
-        // prevents FUTEX_WAIT from sleeping past that wakeup. Spinning neither
-        // reads the event nor invokes futex.
-        const auto observed = spin ? std::uint32_t{0} : event.load(std::memory_order_seq_cst);
+        const bool spinning = spin_wait ||
+            (hybrid && Clock::now() - started < spin_duration);
+        // Before sleeping, snapshot the notification word BEFORE the capacity
+        // predicate. ACK release-stores progress, then increments this event.
+        // A change after the snapshot prevents FUTEX_WAIT missing that wakeup.
+        // The active spin phase avoids notification loads and syscalls.
+        const auto observed = spinning ? std::uint32_t{0} : event.load(std::memory_order_seq_cst);
         const auto result = try_publish(payload);
         if (result.status != MessageStatus::BUFFER_FULL) return result;
         if (stop.stop_requested()) return {MessageStatus::CANCELLED};
 
-        if (spin) {
-            // A processor hint, not a scheduler yield or a sleep. The next loop
-            // checks cancellation/deadline before making another ring attempt.
+        if (spinning) {
+            // A processor hint, not a scheduler yield or a sleep. HYBRID
+            // transitions to futex waiting after spin_duration expires.
             _mm_pause();
             continue;
         }
@@ -404,7 +411,8 @@ MessageStatus Channel::acknowledge(std::uint64_t sequence) noexcept {
     // complete only when the caller chooses to acknowledge.
     subscriber(mapping_, subscriber_index_).ack.value.store(sequence, std::memory_order_release);
     pending_ack_ = 0;
-    if (config_.backpressure.policy == BackpressurePolicy::BLOCK) {
+    if (config_.backpressure.policy == BackpressurePolicy::BLOCK ||
+        config_.backpressure.policy == BackpressurePolicy::HYBRID) {
         auto& event = control(mapping_).space.value;
         event.fetch_add(1, std::memory_order_seq_cst);
         // Shared FUTEX_WAKE, never FUTEX_PRIVATE_FLAG: subscribers may live in

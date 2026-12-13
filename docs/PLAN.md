@@ -11,7 +11,7 @@ C++20 library, Linux x86-64, one publisher and multiple subscribers. Subscribers
 3. REJECT SPSC (implemented; deterministic crash-transition injection pending): complete-message publication, copy-out receive, explicit ACK, full/empty results, wraparound and subprocess tests.
 4. REJECT broadcast and restart (implemented; exhaustive fault injection pending): per-subscriber cursors, slowest-reader retention, deterministic crash tests.
 5. DROP_NEWEST (implemented; Linux CI passed): explicit incoming-loss opt-in, `DROPPED_NEWEST` result, and shared publication/drop statistics, without mutating accepted backlog. Reconnect, publisher handoff, rejected/error calls, and retained-message replay passed Linux tests. Counter saturation was reviewed without an exhaustive runtime saturation test.
-6. BLOCK (implemented; native GCC/Clang and sanitizer checks passed): optional deadlines, stop-token cancellation, shared futex notifications and periodic missed-wakeup/crash rechecks. SPIN_WAIT is implemented and passed Linux CI; HYBRID remains pending.
+6. BLOCK (implemented; native GCC/Clang and sanitizer checks passed): optional deadlines, stop-token cancellation, shared futex notifications and periodic missed-wakeup/crash rechecks. SPIN_WAIT is tested on Linux CI. HYBRID is implemented with tests; Linux CI validation remains pending.
 7. OVERWRITE_OLDEST: reservation/generation protocol, explicit loss opt-in, gap detection, stale-ACK rejection. Return READER_BUSY without eviction or publication if a reader is copying the target slot. Prove safety before implementation.
 8. Policy test matrix: unit tests, subprocess tests, deterministic fault injection, randomized sequence/checksum stress, allocation audits.
 9. Native benchmarks: per-policy attempted/accepted/delivered/lost rates, p50/p99/p99.9 latency, throughput, CPU, fanout and saturation. Separate publish-call, delivery, and all-ACK timing. Preserve raw repeated results and host details.
@@ -26,7 +26,7 @@ C++20 library, Linux x86-64, one publisher and multiple subscribers. Subscribers
 | SPIN_WAIT | `try_publish`: BUFFER_FULL; `publish`: busy-poll until space, timeout or cancellation | ACK before reuse |
 | DROP_NEWEST | Return DROPPED_NEWEST and count the incoming drop | Accepted backlog and ACK cursors retained |
 | OVERWRITE_OLDEST | Safely evict or return READER_BUSY | Evicted messages lost; report gaps |
-| HYBRID | Spin for a duration, then sleep | ACK before reuse |
+| HYBRID | `try_publish`: BUFFER_FULL; `publish`: spin for `spin_duration`, then futex-wait until space, timeout or cancellation | ACK before reuse |
 
 Keep storage, retention and waiting layers separate. Select policy at creation, validate attachments, and do not switch retention modes live. Ordinary concurrent payload copying and overwrite is unsafe even with a sequence check afterward. Use short read reservations and exclusive replacement; abandoned reservations require verified ownership recovery, not timeout-based reclamation.
 
@@ -52,7 +52,7 @@ Acceptance tests cover opt-in validation, full-ring result, unchanged retained p
 - REJECT and DROP_NEWEST hot paths remain unchanged and syscall-free. Polling performs no dynamic allocation or mutex locking; BLOCK ACK includes a syscall. Bounded polling attempts do not imply a bounded blocking call or hard real-time response deadline.
 - ABI version 5 grows the shared control area from 128 to 192 bytes for notification state. Existing objects require explicit removal and recreation. No subscriber removal or live policy changes are introduced.
 
-Native GCC Debug, GCC ASan/UBSan, and Clang Release validation passed, including 20 repetitions of BLOCK and broadcast checks plus installed-package consumption. Tests exercise immediate success/full behavior, zero and finite timeouts, pre-cancellation and cancellation while waiting, wakeup after ACK in another process, unchanged counters on unsuccessful waits, and repeated capacity/wait races. Dedicated crash-transition injection remains a later hardening task; do not describe periodic rechecks as proof of exhaustive crash recovery. SPIN_WAIT has its own contract below; HYBRID remains separate follow-up work.
+Native GCC Debug, GCC ASan/UBSan, and Clang Release validation passed, including 20 repetitions of BLOCK and broadcast checks plus installed-package consumption. Tests exercise immediate success/full behavior, zero and finite timeouts, pre-cancellation and cancellation while waiting, wakeup after ACK in another process, unchanged counters on unsuccessful waits, and repeated capacity/wait races. Dedicated crash-transition injection remains a later hardening task; do not describe periodic rechecks as proof of exhaustive crash recovery. SPIN_WAIT and HYBRID have separate contracts below.
 
 ## SPIN_WAIT milestone contract
 
@@ -62,7 +62,14 @@ Native GCC Debug, GCC ASan/UBSan, and Clang Release validation passed, including
 - `spin_duration` remains HYBRID-only and must be zero for SPIN_WAIT. There is no automatic transition to sleeping, automatic affinity, or dedicated-core reservation. CPU capacity must be budgeted by the application; timing and cancellation are not hard scheduling guarantees.
 - ABI remains version 5 with unchanged shared storage. Existing ABI-5 objects need no migration for this implementation. Policy support is distinct from layout compatibility: older binaries can reject SPIN_WAIT operations or subscriber setup. Live policy changes remain unsupported.
 
-Native GCC Debug, GCC ASan/UBSan, and Clang Release checks passed. Tests cover immediate success/full/error results, timeout zero and finite timeout, pre-cancellation and cancellation during polling, slowest-reader gating, cross-process ACK progress, retained payloads, sequence continuity, and unchanged statistics on unsuccessful waits. No measured latency or CPU advantage is claimed. HYBRID and comprehensive failure-transition injection remain later work.
+Native GCC Debug, GCC ASan/UBSan, and Clang Release checks passed. Tests cover immediate success/full/error results, timeout zero and finite timeout, pre-cancellation and cancellation during polling, slowest-reader gating, cross-process ACK progress, retained payloads, sequence continuity, and unchanged statistics on unsuccessful waits. No measured latency or CPU advantage is claimed.
+
+## HYBRID milestone contract
+
+- `try_publish()` remains immediate. `publish()` uses `_mm_pause()` for `spin_duration`, then the process-shared futex path. A zero duration starts with waiting. Timeout covers both phases; cancellation and commit precedence match BLOCK.
+- ACK release-stores progress and notifies the futex event. Periodic bounded waits recheck capacity after wakeups and cover ACK progress committed just before a peer exits. Accepted backlog remains protected until ACK.
+- ABI remains version 5; no new shared state is required. Polling has no dynamic allocation or mutex lock. HYBRID ACK performs a futex wake.
+- Tests cover spin-to-wait ACK wakeup, zero-duration behavior, immediate attempts, cancellation after the spin phase, and a timeout shorter than the spin duration. Linux CI validation remains pending; no performance advantage or exhaustive crash recovery is claimed.
 
 ## Open before the relevant implementation stage
 

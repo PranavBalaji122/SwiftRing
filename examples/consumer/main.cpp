@@ -42,13 +42,15 @@ int main() {
         }
         Channel::unlink(name);
         created = false;
-        for (const auto policy : {BackpressurePolicy::BLOCK, BackpressurePolicy::SPIN_WAIT}) {
+        for (const auto policy : {BackpressurePolicy::BLOCK, BackpressurePolicy::SPIN_WAIT, BackpressurePolicy::HYBRID}) {
             {
                 ChannelConfig config;
                 config.capacity = 2;
                 config.max_subscribers = 1;
                 config.backpressure.policy = policy;
                 config.backpressure.timeout = std::chrono::milliseconds{5};
+                if (policy == BackpressurePolicy::HYBRID)
+                    config.backpressure.spin_duration = std::chrono::microseconds{20};
                 auto publisher = Channel::create(name, config);
                 created = true;
                 auto receiver = Channel::open(name);
@@ -71,7 +73,7 @@ int main() {
             Channel::unlink(name);
             created = false;
         }
-        std::cout << "Installed SwiftRing: BLOCK and SPIN_WAIT timeout preserves backlog and ACK permits progress.\n";
+        std::cout << "Installed SwiftRing: BLOCK, SPIN_WAIT, and HYBRID timeout preserve backlog and ACK permits progress.\n";
         std::cout << "Installed SwiftRing: published 2, dropped 1, received and ACKed 2.\n";
         return 0;
     } catch (const std::exception& error) {

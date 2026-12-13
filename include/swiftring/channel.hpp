@@ -48,7 +48,8 @@ public:
     // Existing IDs reconnect at their retained ACK cursor, even during publishing.
     void claim_subscriber(std::string_view id = "default");
     // Applies the configured policy. BLOCK sleeps; SPIN_WAIT busy-polls with
-    // CPU pause hints. Both support timeout and cooperative cancellation.
+    // CPU pause hints; HYBRID spins for spin_duration then sleeps. All wait
+    // policies support timeout and cooperative cancellation.
     // try_publish always makes one immediate attempt.
     [[nodiscard]] MessageResult publish(std::span<const std::byte> payload,
                                         std::stop_token stop = {}) noexcept;

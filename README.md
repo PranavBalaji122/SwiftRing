@@ -2,7 +2,7 @@
 
 A C++20 shared-memory broadcast library targeting Linux x86-64.
 
-**Status: REJECT, DROP_NEWEST, BLOCK, and SPIN_WAIT tested on Linux x86-64.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. HYBRID, OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
+**Status: REJECT, DROP_NEWEST, BLOCK, and SPIN_WAIT tested on Linux x86-64; HYBRID implemented and awaiting Linux CI.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
 
 ## Build
 
@@ -91,8 +91,8 @@ Normally each endpoint runs in a separate process. Close all handles before unli
 - Receive returns that subscriber's oldest unacknowledged message. Repeated receive returns it again until ACK. An undersized destination reports its required size without authorizing a new ACK.
 - ACK accepts only the sequence successfully received by that handle. Duplicate, skipped, or zero ACKs fail. ACK state and subscriber identity transfer with a moved handle.
 - Empty messages are valid. Sequence exhaustion returns `SEQUENCE_EXHAUSTED`; drain and recreate instead of wrapping identity.
-- REJECT, DROP_NEWEST, BLOCK, and SPIN_WAIT are implemented. Other policies return `UNSUPPORTED` on publication; subscriber claims reject those unimplemented policies at setup.
-- Polling operations perform no allocation or mutex locking. REJECT and DROP_NEWEST hot paths remain syscall-free; SPIN_WAIT ACK is also syscall-free. BLOCK ACK performs a futex wake. `try_publish()` scans the configured subscriber table: O(max_subscribers), and O(1) when configured for one subscriber and fixed-size payloads. Receive/ACK use only their subscriber's cursor; BLOCK ACK also updates the shared notification word.
+- REJECT, DROP_NEWEST, BLOCK, SPIN_WAIT, and HYBRID are implemented. Other policies return `UNSUPPORTED` on publication; subscriber claims reject those unimplemented policies at setup.
+- Polling operations perform no allocation or mutex locking. REJECT, DROP_NEWEST, and SPIN_WAIT ACK remain syscall-free. BLOCK and HYBRID ACK perform a futex wake. `try_publish()` scans the configured subscriber table: O(max_subscribers), and O(1) when configured for one subscriber and fixed-size payloads. Receive/ACK use only their subscriber's cursor; BLOCK and HYBRID ACK also update the shared notification word.
 - A handle is single-thread-owned. After fork, close inherited handles or exec; do not use inherited endpoint roles.
 
 ### Ordering and restart contract
@@ -220,7 +220,7 @@ BLOCK uses process-shared futex waits with requested sleep intervals of at most 
 
 The kernel atomically checks the futex word against the expected value before sleeping. SwiftRing rechecks its capacity predicate after wakes, expected-value changes (`EAGAIN`), signal interruptions (`EINTR`), and periodic wait expiry; a wake alone does not prove space is available. See [Linux FUTEX_WAIT semantics](https://man7.org/linux/man-pages/man2/FUTEX_WAIT.2const.html). The periodic recovery mechanism does not constitute comprehensive crash-transition fault-injection coverage.
 
-BLOCK native tests passed in GCC Debug, GCC ASan/UBSan, and Clang Release. Subscriber removal and live configuration changes are not implemented; a retained offline subscriber can keep the ring full until it reconnects and ACKs. HYBRID remains a future policy.
+BLOCK native tests passed in GCC Debug, GCC ASan/UBSan, and Clang Release. Subscriber removal and live configuration changes are not implemented; a retained offline subscriber can keep the ring full until it reconnects and ACKs. HYBRID uses the same ACK notification and timeout path after its configured spin phase.
 
 ### BLOCK verification
 
@@ -251,3 +251,20 @@ With `timeout = std::nullopt`, a full ring causes unbounded busy polling until s
 ### SPIN_WAIT verification
 
 [Linux CI](https://github.com/PranavBalaji122/SwiftRing/actions/runs/48589928472) passed under GCC Debug, GCC ASan/UBSan, and Clang Release. Tests cover immediate attempts, zero/finite timeouts, cancellation, slowest-reader retention, cross-process ACK progress, sequence continuity, and unchanged counters on unsuccessful waits. Performance benchmarks and comprehensive crash-transition coverage remain future work.
+
+## HYBRID publication
+
+Select `BackpressurePolicy::HYBRID` to busy-spin with the x86 pause hint for `spin_duration`, then wait on the shared futex notification used by BLOCK. A zero spin duration starts in the waiting phase. `try_publish()` remains a single immediate attempt. The overall optional timeout includes both phases; stop-token cancellation and ACK-before-reuse match BLOCK and SPIN_WAIT. ACK progress is release-stored before the notification, and bounded futex rechecks cover missed notifications and peers that exit after committing an ACK.
+
+```cpp
+swiftring::ChannelConfig config;
+config.backpressure.policy = swiftring::BackpressurePolicy::HYBRID;
+config.backpressure.spin_duration = std::chrono::microseconds{20};
+config.backpressure.timeout = std::chrono::milliseconds{5};
+```
+
+HYBRID does not discard accepted messages or bypass the slowest subscriber. It trades CPU use during the initial spin interval for fewer sleep/wakeup transitions when capacity is released quickly. It does not guarantee a latency advantage or hard timeout. HYBRID ACK performs a futex wake; polling allocates no memory and takes no mutex. ABI remains version 5.
+
+### HYBRID verification
+
+Tests exercise spin-to-wait ACK wakeup, zero-duration behavior, immediate `try_publish()`, cancellation after the spin phase, and an overall deadline shorter than the spin duration. Linux CI validation is pending. Performance benchmarks and exhaustive crash-transition injection remain future work.
