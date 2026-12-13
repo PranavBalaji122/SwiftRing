@@ -29,8 +29,8 @@ jobs:
         run: |
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
-      - name: Repeat broadcast and BLOCK concurrency checks
-        run: ctest --test-dir build -R '^(broadcast|block)$' --repeat until-fail:20 --output-on-failure
+      - name: Repeat broadcast and wait-policy concurrency checks
+        run: ctest --test-dir build -R '^(broadcast|block|spin_wait)$' --repeat until-fail:20 --output-on-failure
       - name: Verify external consumption
         run: |
           cmake --install build
