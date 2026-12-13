@@ -32,7 +32,7 @@ ChannelConfig configuration(std::chrono::nanoseconds spin, std::optional<std::ch
     config.backpressure.timeout = timeout;
     return config;
 }
-auto payload(std::uint64_t value) { return std::as_bytes(std::span{&value, 1}); }
+auto payload(const std::uint64_t& value) { return std::as_bytes(std::span{&value, 1}); }
 void fill(Channel& publisher) {
     const std::uint64_t value = 1;
     require(publisher.try_publish(payload(value)).status == MessageStatus::PUBLISHED, "first fill failed");
@@ -110,7 +110,8 @@ void cancellation_after_spin_phase() {
     const std::uint64_t value = 3;
     MessageResult result{MessageStatus::WAIT_ERROR};
     std::atomic<bool> entered{false};
-    std::jthread worker([channel = std::move(publisher), &result, &entered, value](std::stop_token stop) mutable {
+    std::jthread worker([channel = std::move(publisher), &result, &entered,
+                         value = std::uint64_t{3}](std::stop_token stop) mutable {
         entered.store(true, std::memory_order_release);
         result = channel.publish(payload(value), stop);
     });
