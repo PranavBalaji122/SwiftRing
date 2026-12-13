@@ -11,7 +11,7 @@ C++20 library, Linux x86-64, one publisher and multiple subscribers. Subscribers
 3. REJECT SPSC (implemented; deterministic crash-transition injection pending): complete-message publication, copy-out receive, explicit ACK, full/empty results, wraparound and subprocess tests.
 4. REJECT broadcast and restart (implemented; exhaustive fault injection pending): per-subscriber cursors, slowest-reader retention, deterministic crash tests.
 5. DROP_NEWEST (implemented; Linux CI passed): explicit incoming-loss opt-in, `DROPPED_NEWEST` result, and shared publication/drop statistics, without mutating accepted backlog. Reconnect, publisher handoff, rejected/error calls, and retained-message replay passed Linux tests. Counter saturation was reviewed without an exhaustive runtime saturation test.
-6. BLOCK (implemented; native GCC/Clang and sanitizer checks passed): optional deadlines, stop-token cancellation, shared futex notifications and periodic missed-wakeup/crash rechecks. SPIN_WAIT is tested on Linux CI. HYBRID is implemented with tests; Linux CI validation remains pending.
+6. BLOCK, SPIN_WAIT, and HYBRID are implemented and passed Linux CI across GCC Debug, GCC Debug with ASan/UBSan, and Clang Release. HYBRID received 20 repeat runs alongside the other wait-policy concurrency checks and installed-package consumption.
 7. OVERWRITE_OLDEST: reservation/generation protocol, explicit loss opt-in, gap detection, stale-ACK rejection. Return READER_BUSY without eviction or publication if a reader is copying the target slot. Prove safety before implementation.
 8. Policy test matrix: unit tests, subprocess tests, deterministic fault injection, randomized sequence/checksum stress, allocation audits.
 9. Native benchmarks: per-policy attempted/accepted/delivered/lost rates, p50/p99/p99.9 latency, throughput, CPU, fanout and saturation. Separate publish-call, delivery, and all-ACK timing. Preserve raw repeated results and host details.
@@ -69,7 +69,7 @@ Native GCC Debug, GCC ASan/UBSan, and Clang Release checks passed. Tests cover i
 - `try_publish()` remains immediate. `publish()` uses `_mm_pause()` for `spin_duration`, then the process-shared futex path. A zero duration starts with waiting. Timeout covers both phases; cancellation and commit precedence match BLOCK.
 - ACK release-stores progress and notifies the futex event. Periodic bounded waits recheck capacity after wakeups and cover ACK progress committed just before a peer exits. Accepted backlog remains protected until ACK.
 - ABI remains version 5; no new shared state is required. Polling has no dynamic allocation or mutex lock. HYBRID ACK performs a futex wake.
-- Tests cover spin-to-wait ACK wakeup, zero-duration behavior, immediate attempts, cancellation after the spin phase, and a timeout shorter than the spin duration. Linux CI validation remains pending; no performance advantage or exhaustive crash recovery is claimed.
+- Tests cover spin-to-wait ACK wakeup, zero-duration behavior, immediate attempts, cancellation after the spin phase, and a timeout shorter than the spin duration. [Linux CI](https://github.com/PranavBalaji122/SwiftRing/actions/runs/49082927739) passed the GCC Debug, GCC Debug with ASan/UBSan, and Clang Release matrix, including repeated concurrency checks and external package consumption. No performance advantage or exhaustive crash recovery is claimed.
 
 ## Open before the relevant implementation stage
 

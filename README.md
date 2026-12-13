@@ -2,7 +2,7 @@
 
 A C++20 shared-memory broadcast library targeting Linux x86-64.
 
-**Status: REJECT, DROP_NEWEST, BLOCK, and SPIN_WAIT tested on Linux x86-64; HYBRID implemented and awaiting Linux CI.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
+**Status: REJECT, DROP_NEWEST, BLOCK, SPIN_WAIT, and HYBRID tested on Linux x86-64.** One publisher sends each accepted message to every registered subscriber. Stable subscriber IDs retain independent ACK progress across reconnects. OVERWRITE_OLDEST, subscriber removal, and comprehensive fault-transition recovery remain pending. No performance claims are made.
 
 ## Build
 
@@ -267,4 +267,4 @@ HYBRID does not discard accepted messages or bypass the slowest subscriber. It t
 
 ### HYBRID verification
 
-Tests exercise spin-to-wait ACK wakeup, zero-duration behavior, immediate `try_publish()`, cancellation after the spin phase, and an overall deadline shorter than the spin duration. Linux CI validation is pending. Performance benchmarks and exhaustive crash-transition injection remain future work.
+Tests exercise spin-to-wait ACK wakeup, zero-duration behavior, immediate `try_publish()`, cancellation after the spin phase, and an overall deadline shorter than the spin duration. [Linux CI](https://github.com/PranavBalaji122/SwiftRing/actions/runs/49082927739) passed GCC Debug, GCC Debug with ASan/UBSan, and Clang Release, including 20 repeat runs of HYBRID and the other wait-policy checks and installed-package consumption. Performance benchmarks and exhaustive crash-transition injection remain future work.
