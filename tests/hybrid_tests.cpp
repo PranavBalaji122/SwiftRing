@@ -107,7 +107,6 @@ void cancellation_after_spin_phase() {
     reader.claim_subscriber("reader");
     publisher.claim_publisher();
     fill(publisher);
-    const std::uint64_t value = 3;
     MessageResult result{MessageStatus::WAIT_ERROR};
     std::atomic<bool> entered{false};
     std::jthread worker([channel = std::move(publisher), &result, &entered,
